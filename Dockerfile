@@ -1,4 +1,4 @@
-FROM python:3.12.12-slim-bookworm
+FROM python:3.15.3-slim-bookworm
 
 LABEL org.opencontainers.image.title="seerr-prefetch" \
       org.opencontainers.image.description="Automatically request the next TV season in Seerr based on active Jellyfin playback" \
