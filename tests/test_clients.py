@@ -438,3 +438,43 @@ def test_seerr_tv_details_and_request_status_codes() -> None:
     with pytest.raises(SeerrError) as exc_500:
         client.create_season_request(payload)
     assert exc_500.value.status_code == 500
+
+
+def test_seerr_get_season_air_date_and_episode_fallback() -> None:
+    responses: dict[str, dict[str, Any]] = {
+        "/api/v1/tv/1421/season/2": {
+            "id": 200,
+            "airDate": "2010-09-22",
+            "episodes": [{"episodeNumber": 1, "airDate": "2010-09-22"}],
+        },
+        "/api/v1/tv/1421/season/3": {
+            "id": 300,
+            "airDate": "",
+            "episodes": [
+                {"episodeNumber": 2, "airDate": "2011-09-28"},
+                {"episodeNumber": 1, "airDate": "2011-09-21"},
+                {"episodeNumber": 3, "airDate": "not-a-date"},
+            ],
+        },
+        "/api/v1/tv/1421/season/4": {
+            "id": 400,
+            "airDate": None,
+            "episodes": [{"episodeNumber": 1, "airDate": None}],
+        },
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=responses[request.url.path])
+
+    client = SeerrClient(
+        "http://seerr:5055",
+        "seerr-key",
+        http_client=httpx.Client(
+            base_url="http://seerr:5055",
+            transport=httpx.MockTransport(handler),
+        ),
+    )
+
+    assert client.get_season_air_date(1421, 2) == "2010-09-22"
+    assert client.get_season_air_date(1421, 3) == "2011-09-21"
+    assert client.get_season_air_date(1421, 4) is None

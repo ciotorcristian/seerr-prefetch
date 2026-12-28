@@ -345,6 +345,16 @@ class PrefetchEngine:
         if not self._settings.allow_unaired_seasons:
             air_date = _parse_air_date(next_season_info.air_date)
             if air_date is None:
+                logger.debug(
+                    "Season airDate missing on /api/v1/tv/%d for S%02d; "
+                    "checking /api/v1/tv/%d/season/%d fallback",
+                    tmdb_id,
+                    target_season,
+                    tmdb_id,
+                    target_season,
+                )
+                air_date = _parse_air_date(self._seerr.get_season_air_date(tmdb_id, target_season))
+            if air_date is None:
                 logger.info(
                     "Skipping '%s' S%02d (tmdb=%d): airDate is TBA and ALLOW_UNAIRED_SEASONS=false",
                     tv_details.name,

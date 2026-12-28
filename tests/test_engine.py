@@ -129,6 +129,7 @@ class Harness:
         sessions: list[dict[str, Any]] | None = None,
         series_provider_ids: dict[str, dict[str, str]] | None = None,
         tv_by_id: dict[int, dict[str, Any]] | None = None,
+        season_details_by_key: dict[tuple[int, int], dict[str, Any]] | None = None,
         seerr_users: list[dict[str, Any]] | None = None,
         today: date = date(2026, 5, 10),
     ) -> None:
@@ -141,6 +142,9 @@ class Harness:
         )
         self.tv_by_id: dict[int, dict[str, Any]] = (
             tv_by_id if tv_by_id is not None else {95396: _seerr_tv_json()}
+        )
+        self.season_details_by_key: dict[tuple[int, int], dict[str, Any]] = (
+            season_details_by_key if season_details_by_key is not None else {}
         )
         self.seerr_users: list[dict[str, Any]] = (
             seerr_users
@@ -163,6 +167,7 @@ class Harness:
         self.seerr_post_timeout: bool = False
 
         self.seerr_tv_calls = 0
+        self.seerr_season_calls = 0
         self.seerr_user_calls = 0
         self.seerr_post_payloads: list[dict[str, Any]] = []
         self.webhook_payloads: list[dict[str, Any]] = []
@@ -229,10 +234,18 @@ class Harness:
 
     def _handle_seerr(self, request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path.startswith("/api/v1/tv/"):
+            parts = request.url.path.removeprefix("/api/v1/tv/").split("/")
+            if len(parts) == 3 and parts[1] == "season":
+                self.seerr_season_calls += 1
+                key = (int(parts[0]), int(parts[2]))
+                return httpx.Response(
+                    200,
+                    json=self.season_details_by_key.get(key, {"airDate": None, "episodes": []}),
+                )
             self.seerr_tv_calls += 1
             if self.seerr_tv_fail_status is not None:
                 return httpx.Response(self.seerr_tv_fail_status, json={"message": "server error"})
-            tmdb_id = int(request.url.path.rsplit("/", 1)[-1])
+            tmdb_id = int(parts[0])
             return httpx.Response(200, json=self.tv_by_id[tmdb_id])
 
         if request.method == "GET" and request.url.path == "/api/v1/user":
@@ -457,6 +470,92 @@ def test_unaired_tba_and_lookahead_days_boundaries() -> None:
         today=today,
     )
     assert [r.action for r in h_past_cutoff.engine.poll_once()] == ["unaired_future"]
+    assert h_past_cutoff.seerr_season_calls == 0
+
+
+def test_tvdb_empty_air_date_falls_back_to_season_endpoint() -> None:
+    """Seerr's TVDB provider returns airDate: '' on /api/v1/tv/{id}; recover via /season/{n}."""
+    today = date(2026, 12, 28)
+    tv_tvdb = _seerr_tv_json(
+        tmdb_id=1421,
+        name="Modern Family",
+        seasons=[
+            {"id": 1, "seasonNumber": 1, "episodeCount": 24, "airDate": "", "name": "1"},
+            {"id": 2, "seasonNumber": 2, "episodeCount": 24, "airDate": "", "name": "2"},
+        ],
+    )
+
+    # 1. Past season recovered from season detail endpoint -> requested!
+    h_past = Harness(
+        settings=_make_settings(ALLOW_UNAIRED_SEASONS=False),
+        sessions=[_jf_episode_session(season=1, episode=24, series_name="Modern Family")],
+        series_provider_ids={"series-1": {"Tmdb": "1421"}},
+        tv_by_id={1421: tv_tvdb},
+        season_details_by_key={
+            (1421, 2): {
+                "id": 200,
+                "airDate": "2010-09-22",
+                "episodes": [{"episodeNumber": 1, "airDate": "2010-09-22"}],
+            }
+        },
+        today=today,
+    )
+    assert [r.action for r in h_past.engine.poll_once()] == ["requested"]
+    assert h_past.seerr_season_calls == 1
+    assert h_past.seerr_post_payloads == [
+        {
+            "mediaType": "tv",
+            "mediaId": 1421,
+            "seasons": [2],
+            "is4k": False,
+            "userId": 4,
+        }
+    ]
+
+    # 2. Season detail airDate empty -> earliest episode airDate recovered (future -> skipped).
+    h_future = Harness(
+        settings=_make_settings(ALLOW_UNAIRED_SEASONS=False, UNAIRED_LOOKAHEAD_DAYS=0),
+        sessions=[_jf_episode_session(season=1, episode=24, series_name="Modern Family")],
+        series_provider_ids={"series-1": {"Tmdb": "1421"}},
+        tv_by_id={1421: tv_tvdb},
+        season_details_by_key={
+            (1421, 2): {
+                "id": 200,
+                "airDate": "",
+                "episodes": [
+                    {"episodeNumber": 2, "airDate": "2027-03-08"},
+                    {"episodeNumber": 1, "airDate": "2027-03-01"},
+                ],
+            }
+        },
+        today=today,
+    )
+    assert [r.action for r in h_future.engine.poll_once()] == ["unaired_future"]
+    assert h_future.seerr_season_calls == 1
+    assert h_future.seerr_post_payloads == []
+
+    # 3. Both endpoints lack an airDate -> genuinely TBA -> skipped.
+    h_tba = Harness(
+        settings=_make_settings(ALLOW_UNAIRED_SEASONS=False),
+        sessions=[_jf_episode_session(season=1, episode=24, series_name="Modern Family")],
+        series_provider_ids={"series-1": {"Tmdb": "1421"}},
+        tv_by_id={1421: tv_tvdb},
+        season_details_by_key={(1421, 2): {"id": 200, "airDate": None, "episodes": []}},
+        today=today,
+    )
+    assert [r.action for r in h_tba.engine.poll_once()] == ["unaired_tba"]
+    assert h_tba.seerr_season_calls == 1
+
+    # 4. ALLOW_UNAIRED_SEASONS=true skips fallback endpoint entirely.
+    h_allow = Harness(
+        settings=_make_settings(ALLOW_UNAIRED_SEASONS=True),
+        sessions=[_jf_episode_session(season=1, episode=24, series_name="Modern Family")],
+        series_provider_ids={"series-1": {"Tmdb": "1421"}},
+        tv_by_id={1421: tv_tvdb},
+        today=today,
+    )
+    assert [r.action for r in h_allow.engine.poll_once()] == ["requested"]
+    assert h_allow.seerr_season_calls == 0
 
 
 @pytest.mark.parametrize(

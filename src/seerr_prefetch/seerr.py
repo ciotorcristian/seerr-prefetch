@@ -6,6 +6,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date
 from enum import IntEnum
 from typing import Any, Literal
 
@@ -171,6 +172,20 @@ def _as_int(value: Any, default: int = 0) -> int:
     if isinstance(value, int):
         return value
     return default
+
+
+def _extract_iso_date(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if len(text) < 10:
+        return None
+    candidate = text[:10]
+    try:
+        date.fromisoformat(candidate)
+    except ValueError:
+        return None
+    return candidate
 
 
 def _extract_error_message(response: httpx.Response) -> str | None:
@@ -346,6 +361,35 @@ class SeerrClient:
             seasons=tuple(parsed_seasons),
             media_info=media_info,
         )
+
+    def get_season_air_date(self, tmdb_id: int, season_number: int) -> str | None:
+        """Resolve a season's air date via GET /api/v1/tv/{tvId}/season/{seasonNumber}.
+
+        Seerr's TVDB provider hardcodes ``air_date: ''`` on ``GET /api/v1/tv/{tvId}``
+        (server/api/tvdb/index.ts), so falling back to the season detail endpoint
+        recovers ``airDate`` (or the earliest episode ``airDate``) when missing.
+        """
+        data = self._get_json(f"/api/v1/tv/{tmdb_id}/season/{season_number}")
+        if not isinstance(data, dict):
+            raise SeerrError(
+                f"Unexpected response format from Seerr /api/v1/tv/{tmdb_id}/season/{season_number}"
+            )
+
+        season_air_date = _extract_iso_date(data.get("airDate"))
+        if season_air_date is not None:
+            return season_air_date
+
+        episode_dates: list[str] = []
+        raw_episodes = data.get("episodes")
+        if isinstance(raw_episodes, list):
+            for ep in raw_episodes:
+                if not isinstance(ep, dict):
+                    continue
+                ep_date = _extract_iso_date(ep.get("airDate"))
+                if ep_date is not None:
+                    episode_dates.append(ep_date)
+
+        return min(episode_dates) if episode_dates else None
 
     def refresh_user_map(self) -> dict[str, int]:
         """Fetch all Seerr users via paginated GET /api/v1/user and rebuild the Jellyfin user map."""
